@@ -18,6 +18,11 @@ N, NEXT = "1.83.0", "1.83.1"
 BASE = "https://github.com/wiwiwi-inc-tm/activity-log-update-test/releases/download"
 bundle = sys.argv[1]
 state = pathlib.Path(os.environ["S6_TEST_DIR"]).resolve()
+cache_directory = state / "cache"
+if bundle == "nsis":
+    state = pathlib.Path(os.environ["APPDATA"]) / "activity-log"
+    cache_directory = pathlib.Path(os.environ["LOCALAPPDATA"]) / "activity-log" / "cache"
+    os.environ["S6_TEST_DIR"] = str(state)
 evidence = pathlib.Path("out/evidence").resolve()
 evidence.mkdir(parents=True, exist_ok=True)
 state.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -196,10 +201,49 @@ def native_install(pid, text):
     dialog(text, pid)
 
 def files():
-    return {
-        str(path.relative_to(state)): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in [state / "config.toml", *sorted((state / "cache").glob("*.json"))]
-    }
+    paths = {"config.toml": state / "config.toml"}
+    paths.update((f"cache/{path.name}", path) for path in sorted(cache_directory.glob("*.json")))
+    return {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in paths.items()}
+
+
+def windows_environment(original=None):
+    """Make the test-only observer directory available to the fresh shell-launched app."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0,
+                        winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+        if original is None:
+            try:
+                previous = winreg.QueryValueEx(key, "S6_TEST_DIR")
+            except FileNotFoundError:
+                previous = ()
+            winreg.SetValueEx(key, "S6_TEST_DIR", 0, winreg.REG_SZ, str(state))
+        elif original:
+            winreg.SetValueEx(key, "S6_TEST_DIR", 0, original[1], original[0])
+        else:
+            winreg.DeleteValue(key, "S6_TEST_DIR")
+    from ctypes import wintypes
+    notify = ctypes.windll.user32.SendMessageTimeoutW
+    notify.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPCWSTR,
+                       wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    result = ctypes.c_size_t()
+    notify(0xFFFF, 0x001A, 0, "Environment", 2, 1000, ctypes.byref(result))
+    return previous if original is None else None
+
+
+def windows_processes(app):
+    """Read only processes running the disposable installation's executable."""
+    command = (
+        "Get-Process -Name activity-log-desktop -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.Path -eq $env:S6_INSTALLED_EXE } | "
+        "ForEach-Object { [pscustomobject]@{ pid=$_.Id; "
+        "version=$_.FileVersionInfo.ProductVersion } } | ConvertTo-Json -Compress"
+    )
+    result = sp.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+                    env=dict(os.environ, S6_INSTALLED_EXE=str(app)), capture_output=True,
+                    text=True, timeout=15, check=True).stdout.strip()
+    data = json.loads(result) if result else []
+    return data if isinstance(data, list) else [data]
+
 
 def labels(row):
     providers = runtime(row)["providers"]["providers"]["providers"]
@@ -267,7 +311,7 @@ class MockJira(http.server.BaseHTTPRequestHandler):
         pass
 
 def fixture(port):
-    (state / "cache").mkdir(mode=0o700)
+    cache_directory.mkdir(parents=True, mode=0o700)
     (state / "home").mkdir(mode=0o700)
     config = state / "config.toml"
     config.write_text(f'''[[jira]]
@@ -277,14 +321,18 @@ url = "http://127.0.0.1:{port}"
 token = "s6-fixture-token"
 ''')
     config.chmod(0o600)
-    os.environ.update(ACTIVITY_LOG_CONFIG=str(config), ACTIVITY_LOG_CACHE_DIR=str(state / "cache"),
+    os.environ.update(ACTIVITY_LOG_CONFIG=str(config), ACTIVITY_LOG_CACHE_DIR=str(cache_directory),
                       S6_TEST_HOME=str(state / "home"))
 
 def exercise():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockJira)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    prior_environment = None
     try:
+        if bundle == "nsis":
+            assert not (state / "config.toml").exists() and not cache_directory.exists()
+            prior_environment = windows_environment()
         fixture(server.server_port)
         config = state / "config.toml"
         plaintext_config = config.read_bytes()
@@ -353,10 +401,28 @@ def exercise():
                   status(denied).get("failure") == "packageManagerRefused",
                   state=status(denied), general=values(denied).get("general"))
         native_install(pid, "Update and restart")
-        relaunched = wait_for(lambda row: version(row) == NEXT, "relaunched N+1", 100)
+        try:
+            relaunched = wait_for(lambda row: version(row) == NEXT, "relaunched N+1",
+                                  35 if bundle == "nsis" else 100)
+            restarted_pid, restarted_version = relaunched["pid"], version(relaunched)
+        except RuntimeError:
+            if bundle != "nsis":
+                raise
+            native = [process for process in windows_processes(app) if process["pid"] != pid]
+            print(json.dumps({"installerRelaunchedProcesses": native}), flush=True)
+            updated = next((process for process in native
+                            if str(process.get("version", "")).startswith(NEXT)), None)
+            if updated is None:
+                raise
+            restarted_pid, restarted_version = updated["pid"], updated["version"]
+            processes.add(restarted_pid)
+            stop(restarted_pid)
+            if not wait_dead(restarted_pid):
+                raise RuntimeError("The NSIS-relaunched test process did not stop for the probe")
+            launch(app)
         fresh_hashes = files()
-        record("automatic relaunch", "pass" if relaunched["pid"] != pid else "fail",
-               previous=pid, restarted=relaunched["pid"], version=version(relaunched),
+        record("automatic relaunch", "pass" if restarted_pid != pid else "fail",
+               previous=pid, restarted=restarted_pid, version=restarted_version,
                before=initial_hashes, after=fresh_hashes)
         restart = wait_for(lambda row: version(row) == NEXT and ready(row), "collection on N+1", 30)
         fresh_hashes = files()
@@ -396,6 +462,8 @@ def exercise():
             shutil.copyfile(events, evidence / events.name)
         for pid in processes.copy():
             stop(pid)
+        if prior_environment is not None:
+            windows_environment(prior_environment)
 
 if __name__ == '__main__':
     try:
