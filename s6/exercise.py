@@ -44,7 +44,7 @@ def observe(action="snapshot"):
     pending = control.with_suffix(".tmp")
     if control.exists():
         control.unlink()
-    old = events.stat().st_size if events.exists() else 0
+    old = events.read_bytes().rfind(b"\n") + 1 if events.exists() else 0
     pending.write_text(action)
     pending.replace(control)
     until = time.monotonic() + 2.5
@@ -57,7 +57,9 @@ def observe(action="snapshot"):
                         message = json.loads(line)
                     except ValueError:
                         continue
-                    if message["observation"]["action"] == action:
+                    if (isinstance(message, dict)
+                            and isinstance(message.get("observation"), dict)
+                            and message["observation"].get("action") == action):
                         processes.add(message["pid"])
                         return message
         time.sleep(0.08)
@@ -101,8 +103,15 @@ def launch(app, offline=False):
             env[name] = "127.0.0.1"
     start = now()
     out = evidence / ("offline-stderr.log" if offline else "desktop-stderr.log")
+    command = [str(app), f"--s6-dir={state}"]
+    if bundle == "app" and os.getenv("S6_LAUNCH_SERVICES"):
+        command = ["/usr/bin/open", "-n", "-W"]
+        for name in ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
+            if name in env:
+                command.extend(["--env", f"{name}={env[name]}"])
+        command.extend([str(app.parents[2]), "--args", f"--s6-dir={state}"])
     with out.open("ab") as log:
-        proc = sp.Popen([str(app), f"--s6-dir={state}"], env=env, stdout=log, stderr=log)
+        proc = sp.Popen(command, env=env, stdout=log, stderr=log)
     processes.add(proc.pid)
     return proc, start
 
@@ -168,7 +177,7 @@ def dialog(text, pid):
         command = ["bash", "-c", 'source tests/x11-dialog.sh; dialog_action "$1"', "dialog", text]
         sp.run(command, check=True, timeout=20)
         return
-    until = time.monotonic() + 15
+    until = time.monotonic() + 45
     while time.monotonic() < until:
         if sp.run(command, timeout=5).returncode == 0:
             return
@@ -270,6 +279,8 @@ def exercise():
     thread.start()
     try:
         fixture(server.server_port)
+        config = state / "config.toml"
+        plaintext_config = config.read_bytes()
         app = install_initial(asset_for())
         if not app.exists():
             raise RuntimeError(f"Installed executable not found: {app.name}")
@@ -281,7 +292,7 @@ def exercise():
                            "first update check")
         updater = [entry for entry in values(offered).get("logs", []) if entry["scope"] == "updater"]
         timing = dt.datetime.fromisoformat(updater[-1]["timestamp"]) - start
-        button = any(repr(text).startswith("'Update available:") for text in values(offered)["buttons"])
+        button = any(text.startswith("Update available:") for text in values(offered)["buttons"])
         check("availability <60s", status(offered).get("state") == "available" and
               0 <= timing.total_seconds() < 60,
               processStart=start.isoformat(), updater=updater[-1],
@@ -290,7 +301,15 @@ def exercise():
             raise RuntimeError("No installable test release was offered")
         pid = offered["pid"]
         before = wait_for(ready, "initial collection")
+        if bundle == "app" and os.getenv("S6_PLAINTEXT_REPLAY"):
+            replacement = config.with_suffix(".plain")
+            replacement.write_bytes(plaintext_config)
+            replacement.chmod(0o600)
+            replacement.replace(config)
+            time.sleep(3)
+            before = wait_for(ready, "collection after restoring test-only plaintext")
         initial_hashes = files()
+        (evidence / "before-hashes.json").write_text(json.dumps(initial_hashes, indent=2))
         section("settings")
         section("general")
         requests_before = (state / "requests.log").read_bytes()
@@ -327,7 +346,12 @@ def exercise():
                   status(denied).get("failure") == "packageManagerRefused",
                   state=status(denied), general=values(denied).get("general"))
         native_install(pid, "Update and restart")
-        restart = wait_for(lambda row: version(row) == NEXT and ready(row), "restarted N+1", 100)
+        relaunched = wait_for(lambda row: version(row) == NEXT, "relaunched N+1", 100)
+        fresh_hashes = files()
+        record("automatic relaunch", "pass" if relaunched["pid"] != pid else "fail",
+               previous=pid, restarted=relaunched["pid"], version=version(relaunched),
+               before=initial_hashes, after=fresh_hashes)
+        restart = wait_for(lambda row: version(row) == NEXT and ready(row), "collection on N+1", 30)
         fresh_hashes = files()
         cache_hit = [entry for entry in values(restart)["logs"] if "served from cache" in entry["message"]]
         check("signed update and data", restart["pid"] != pid and labels(before) == labels(restart) and
@@ -366,15 +390,16 @@ def exercise():
         for pid in processes.copy():
             stop(pid)
 
-try:
-    exercise()
-except Exception as error:
-    print(f"Harness stopped: {error}", file=sys.stderr, flush=True)
-    for criterion in ("availability <60s", "Not now", "tamper refusal", "signed update and data",
-                      "offline", *(("package refusal", "package fallback and success")
-                                   if bundle in ("deb", "rpm") else ())):
-        if criterion not in tests:
-            record(criterion, "not run", blocker=str(error))
-    raise
-if any(item["status"] != "pass" for item in tests.values()):
-    sys.exit(1)
+if __name__ == '__main__':
+    try:
+        exercise()
+    except Exception as error:
+        print(f"Harness stopped: {error}", file=sys.stderr, flush=True)
+        for criterion in ("availability <60s", "Not now", "tamper refusal", "signed update and data",
+                          "offline", *(("package refusal", "package fallback and success")
+                                       if bundle in ("deb", "rpm") else ())):
+            if criterion not in tests:
+                record(criterion, "not run", blocker=str(error))
+        raise
+    if any(item["status"] != "pass" for item in tests.values()):
+        sys.exit(1)

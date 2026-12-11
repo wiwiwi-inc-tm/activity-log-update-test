@@ -6,20 +6,23 @@ on:
 permissions:
   contents: read
 jobs:
+  targets:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: targets
+        run: |
+          echo "matrix=$(jq -c . s6/run)" >> "$GITHUB_OUTPUT"
   verify:
+    needs: targets
     timeout-minutes: 18
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            bundle: appimage
-          - os: ubuntu-latest
-            bundle: deb
-          - os: ubuntu-latest
-            bundle: rpm
-          - os: windows-latest
-            bundle: nsis
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

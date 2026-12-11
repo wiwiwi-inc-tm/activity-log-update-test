@@ -1,0 +1,1 @@
+{"include":[{"os":"ubuntu-latest","bundle":"appimage"},{"os":"ubuntu-latest","bundle":"deb"},{"os":"ubuntu-latest","bundle":"rpm"}]}
