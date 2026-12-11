@@ -212,10 +212,30 @@ def files():
 def restrict_windows_fixture():
     identity = sp.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True).strip()
     sid = next(csv.reader([identity]))[1]
-    grant = f"*{sid}:(OI)(CI)F"
+    script = (
+        "$sid = [System.Security.Principal.SecurityIdentifier]::new($env:S6_FIXTURE_SID); "
+        "$acl = [System.Security.AccessControl.DirectorySecurity]::new(); "
+        "$acl.SetSecurityDescriptorSddlForm(('O:{0}D:P(A;OICI;FA;;;{0})' -f $sid.Value)); "
+        "Set-Acl -LiteralPath $env:S6_FIXTURE_FOLDER -AclObject $acl; "
+        "$actual = Get-Acl -LiteralPath $env:S6_FIXTURE_FOLDER; "
+        "$rules = @($actual.GetAccessRules($true,$true,"
+        "[System.Security.Principal.SecurityIdentifier])); "
+        "[pscustomobject]@{ownerIsUser=($actual.GetOwner("
+        "[System.Security.Principal.SecurityIdentifier]) -eq $sid); "
+        "protected=$actual.AreAccessRulesProtected; count=$rules.Count; "
+        "onlyUser=(@($rules | Where-Object IdentityReference -ne $sid).Count -eq 0); "
+        "volume=[System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot("
+        "$env:S6_FIXTURE_FOLDER)).DriveFormat} | ConvertTo-Json -Compress"
+    )
     for folder in (state, cache_directory.parent, cache_directory):
-        sp.run(["icacls", str(folder), "/grant:r", grant, "/inheritance:r"],
-               check=True, capture_output=True, timeout=15)
+        output = sp.check_output(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            env=dict(os.environ, S6_FIXTURE_SID=sid, S6_FIXTURE_FOLDER=str(folder)),
+            text=True, timeout=15).strip()
+        verified = json.loads(output)
+        print(json.dumps({"fixtureFolder": folder.name, "acl": verified}), flush=True)
+        assert verified["protected"] and verified["count"] == 1 and verified["onlyUser"]
+
 
 
 def windows_environment(original=None):
@@ -356,12 +376,15 @@ def exercise_export(pid):
     geometry = x11("getwindowgeometry", "--shell", window, capture=True).stdout
     width = int(geometry.split("WIDTH=")[1].splitlines()[0])
     x11("windowactivate", "--sync", window)
-    for offset in (76, 80, 68):
-        x11("mousemove", "--window", window, width - offset, 20)
-        time.sleep(0.7)
-        if "Export Markdown" in values(observe()).get("text", ""):
-            break
-    x11("click", 1)
+    access = sp.run(["/usr/bin/python3", "s6/gtk-export-button.py"], timeout=14)
+    if access.returncode:
+        sp.run(["import", "-window", window, str(evidence / "activity-window.png")], timeout=8)
+        for offset in (76, 80, 68):
+            x11("mousemove", "--window", window, width - offset, 20)
+            time.sleep(0.7)
+            if "Export Markdown" in values(observe()).get("text", ""):
+                break
+        x11("click", 1)
     until = time.monotonic() + 8
     while time.monotonic() < until:
         result = x11("search", "--onlyvisible", "--name", "^Export activity log$",
@@ -398,6 +421,12 @@ def exercise():
             assert not (state / "config.toml").exists() and not cache_directory.exists()
             prior_environment = windows_environment()
         fixture(server.server_port)
+        if test_export:
+            sp.run(["sudo", "-n", "apt-get", "install", "-y", "python3-pyatspi"],
+                   check=True, stdout=sp.DEVNULL, timeout=90)
+            os.environ.pop("NO_AT_BRIDGE", None)
+            sp.run(["dbus-update-activation-environment", "DISPLAY", "XAUTHORITY"],
+                   check=True, timeout=10)
         config = state / "config.toml"
         plaintext_config = config.read_bytes()
         app = install_initial(asset_for())
