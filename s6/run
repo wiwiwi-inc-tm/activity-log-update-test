@@ -1,1 +1,1 @@
-{"buildRun":"48827628163","artifact":"s6-bundles-linux","include":[{"os":"ubuntu-latest","bundle":"rpm"}]}
+{"buildRun":"48827628163","artifact":"s6-bundles-windows","include":[{"os":"windows-latest","bundle":"nsis"}]}
