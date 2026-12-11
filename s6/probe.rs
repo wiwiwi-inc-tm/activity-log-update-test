@@ -1,9 +1,9 @@
-use std::{io::Write, path::PathBuf, time::Duration};
+use std::{io::Write, time::Duration};
 
 use tauri::{Manager, Runtime};
 
 pub fn start<R: Runtime>(app: &tauri::AppHandle<R>) {
-    let Some(directory) = std::env::var_os("S6_TEST_DIR").map(PathBuf::from) else {
+    let Some(directory) = activity_log_core::update::s6_dir() else {
         return;
     };
     let app = app.clone();
@@ -28,7 +28,7 @@ pub fn start<R: Runtime>(app: &tauri::AppHandle<R>) {
 
 #[tauri::command]
 pub fn s6_observe(observation: serde_json::Value) {
-    let Some(directory) = std::env::var_os("S6_TEST_DIR").map(PathBuf::from) else {
+    let Some(directory) = activity_log_core::update::s6_dir() else {
         return;
     };
     let record = serde_json::json!({

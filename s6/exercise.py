@@ -1,0 +1,380 @@
+import ctypes
+import datetime as dt
+import hashlib
+import http.server
+import json
+import os
+import pathlib
+import shutil
+import signal
+import subprocess as sp
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+N, NEXT = "1.83.0", "1.83.1"
+BASE = "https://github.com/wiwiwi-inc-tm/activity-log-update-test/releases/download"
+bundle = sys.argv[1]
+state = pathlib.Path(os.environ["S6_TEST_DIR"]).resolve()
+evidence = pathlib.Path("out/evidence").resolve()
+evidence.mkdir(parents=True, exist_ok=True)
+state.mkdir(parents=True, exist_ok=True, mode=0o700)
+events = state / "observations.jsonl"
+paths = set()
+processes = set()
+tests = {}
+server_requests = []
+
+def record(test, status, **evidence):
+    result = {"criterion": test, "status": status, **evidence}
+    tests[test] = result
+    print(json.dumps(result), flush=True)
+    (globals()["evidence"] / "results.json").write_text(json.dumps(list(tests.values()), indent=2))
+
+def check(test, boolean, **evidence):
+    record(test, "pass" if boolean else "fail", **evidence)
+
+def now():
+    return dt.datetime.now(dt.timezone.utc)
+
+def observe(action="snapshot"):
+    control = state / "control"
+    pending = control.with_suffix(".tmp")
+    if control.exists():
+        control.unlink()
+    old = events.stat().st_size if events.exists() else 0
+    pending.write_text(action)
+    pending.replace(control)
+    until = time.monotonic() + 2.5
+    while time.monotonic() < until:
+        if events.exists():
+            with events.open("rb") as stream:
+                stream.seek(old)
+                for line in stream:
+                    try:
+                        message = json.loads(line)
+                    except ValueError:
+                        continue
+                    if message["observation"]["action"] == action:
+                        processes.add(message["pid"])
+                        return message
+        time.sleep(0.08)
+    return {}
+
+def wait_for(predicate, description, seconds=60):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        row = observe()
+        if row and predicate(row):
+            return row
+        time.sleep(0.14)
+    raise RuntimeError(f"Timed out waiting for {description}")
+
+def values(row):
+    return row.get("observation", {})
+
+def status(row):
+    return values(row).get("update", {}).get("state", {})
+
+def runtime(row):
+    return values(row).get("runtime", {})
+
+def ready(row):
+    return runtime(row).get("activity", {}).get("state", {}).get("kind") == "ready"
+
+def version(row):
+    return row.get("binaryVersion")
+
+def section(name):
+    result = observe(name)
+    if values(result).get("error") or not result:
+        raise RuntimeError(f"Could not open {name}: {values(result)}")
+
+def launch(app, offline=False):
+    env = dict(os.environ)
+    if offline:
+        for name in ("HTTPS_PROXY", "https_proxy"):
+            env[name] = "http://127.0.0.1:1"
+        for name in ("NO_PROXY", "no_proxy"):
+            env[name] = "127.0.0.1"
+    start = now()
+    out = evidence / ("offline-stderr.log" if offline else "desktop-stderr.log")
+    with out.open("ab") as log:
+        proc = sp.Popen([str(app), f"--s6-dir={state}"], env=env, stdout=log, stderr=log)
+    processes.add(proc.pid)
+    return proc, start
+
+def wait_dead(pid):
+    until = time.monotonic() + 12
+    while time.monotonic() < until:
+        if os.name == "nt":
+            kernel = ctypes.windll.kernel32
+            handle = kernel.OpenProcess(0x100000, False, pid)
+            if not handle:
+                return True
+            try:
+                if kernel.WaitForSingleObject(handle, 0) == 0:
+                    return True
+            finally:
+                kernel.CloseHandle(handle)
+        else:
+            try:
+                waited = os.waitpid(pid, os.WNOHANG)
+                if waited[0]:
+                    return True
+            except ChildProcessError:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return True
+        time.sleep(0.1)
+    return False
+
+def stop(pid):
+    if os.name == "nt":
+        sp.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    processes.discard(pid)
+
+def dialog(text, pid):
+    if bundle == "app":
+        command = [os.environ["S6_MAC_DIALOG"], str(pid), text]
+    elif bundle == "nsis":
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            window = user32.FindWindowW(None, "Update Activity Log")
+            if window:
+                owner = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+                if owner.value == pid:
+                    button = 1001 if text == "Not now" else 1000
+                    if user32.PostMessageW(window, 1126, button, 0):
+                        print(f"Native button {text} ({button}) activated in PID {pid}", flush=True)
+                        return
+            time.sleep(.15)
+        raise RuntimeError(f"Could not click {text} in native Windows dialog")
+    else:
+        command = ["bash", "-c", 'source tests/x11-dialog.sh; dialog_action "$1"', "dialog", text]
+        sp.run(command, check=True, timeout=20)
+        return
+    until = time.monotonic() + 15
+    while time.monotonic() < until:
+        if sp.run(command, timeout=5).returncode == 0:
+            return
+        time.sleep(.15)
+    raise RuntimeError(f"Could not click {text} in native macOS dialog")
+
+def native_install(pid, text):
+    section("install")
+    dialog(text, pid)
+
+def files():
+    return {
+        str(path.relative_to(state)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in [state / "config.toml", *sorted((state / "cache").glob("*.json"))]
+    }
+
+def labels(row):
+    providers = runtime(row)["providers"]["providers"]["providers"]
+    return sorted((info["label"], info["status"]) for info in providers)
+
+def asset_for():
+    suffix = {"app": ".app.tar.gz", "appimage": ".AppImage", "deb": ".deb",
+              "rpm": ".rpm", "nsis": "-setup.exe"}[bundle]
+    filename = f"s6-{N}{suffix}"
+    existing = os.getenv("S6_ASSET")
+    if existing:
+        return pathlib.Path(existing).resolve()
+    out = state / filename
+    with urllib.request.urlopen(f"{BASE}/v{N}/{filename}", timeout=60) as response:
+        with out.open("wb") as target:
+            shutil.copyfileobj(response, target)
+    return out
+
+def install_initial(asset):
+    if bundle == "app":
+        sp.run(["tar", "-xf", str(asset), "-C", str(state)], check=True)
+        return state / "Activity Log S6.app/Contents/MacOS/activity-log-desktop"
+    if bundle == "appimage":
+        asset.chmod(0o700)
+        os.environ["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+        return asset
+    if bundle == "nsis":
+        sp.run([str(asset), "/S"], check=True, timeout=60)
+        return pathlib.Path(os.environ["LOCALAPPDATA"]) / "Activity Log S6/activity-log-desktop.exe"
+    sudo = shutil.which("sudo")
+    manager, mode = ("dpkg", "-i") if bundle == "deb" else ("rpm", "-U")
+    sp.run([sudo, "-n", manager, mode, str(asset)], check=True, timeout=60)
+    wrappers = state / "wrappers"
+    wrappers.mkdir(exist_ok=True)
+    os.environ.update(S6_REAL_SUDO=sudo, S6_PRIVILEGE_LOG=str(evidence / "privilege.log"),
+                      S6_PRIVILEGE_DECISION=str(state / "decision"))
+    for name in ("pkexec", "zenity", "kdialog", "sudo"):
+        shutil.copyfile("s6/privilege.sh", wrappers / name)
+        (wrappers / name).chmod(0o700)
+    os.environ["PATH"] = str(wrappers) + os.pathsep + os.environ["PATH"]
+    return pathlib.Path(shutil.which("activity-log-desktop"))
+
+class MockJira(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        server_requests.append(path)
+        if self.headers.get("Authorization") != "Bearer s6-fixture-token":
+            self.send_error(401)
+            return
+        if path == "/rest/api/2/myself":
+            payload = {"key": "S6-ACCOUNT", "name": "s6-fixture"}
+        elif path == "/rest/api/2/search":
+            payload = {"total": 0, "issues": []}
+        else:
+            self.send_error(404)
+            return
+        data = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_):
+        pass
+
+def fixture(port):
+    (state / "cache").mkdir(mode=0o700)
+    (state / "home").mkdir(mode=0o700)
+    config = state / "config.toml"
+    config.write_text(f'''[[jira]]
+name = "s6-fixture"
+label = "S6 Jira Fixture"
+url = "http://127.0.0.1:{port}"
+token = "s6-fixture-token"
+''')
+    config.chmod(0o600)
+    os.environ.update(ACTIVITY_LOG_CONFIG=str(config), ACTIVITY_LOG_CACHE_DIR=str(state / "cache"),
+                      S6_TEST_HOME=str(state / "home"))
+
+def exercise():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockJira)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        fixture(server.server_port)
+        app = install_initial(asset_for())
+        if not app.exists():
+            raise RuntimeError(f"Installed executable not found: {app.name}")
+        paths.add(app)
+        bad_marker = state / "tamper"
+        bad_marker.touch()
+        initial, start = launch(app)
+        offered = wait_for(lambda row: status(row).get("state") in ("available", "checkFailed"),
+                           "first update check")
+        updater = [entry for entry in values(offered).get("logs", []) if entry["scope"] == "updater"]
+        timing = dt.datetime.fromisoformat(updater[-1]["timestamp"]) - start
+        button = any(repr(text).startswith("'Update available:") for text in values(offered)["buttons"])
+        check("availability <60s", status(offered).get("state") == "available" and
+              0 <= timing.total_seconds() < 60,
+              processStart=start.isoformat(), updater=updater[-1],
+              seconds=timing.total_seconds(), sidebarIcon=button, update=status(offered))
+        if status(offered).get("state") != "available":
+            raise RuntimeError("No installable test release was offered")
+        pid = offered["pid"]
+        before = wait_for(ready, "initial collection")
+        initial_hashes = files()
+        section("settings")
+        section("general")
+        requests_before = (state / "requests.log").read_bytes()
+        candidate_hash = hashlib.sha256(app.read_bytes()).hexdigest()
+        native_install(pid, "Not now")
+        cancelled = wait_for(lambda row: status(row).get("state") == "available", "cancelled consent")
+        check("Not now", cancelled["pid"] == pid and initial_hashes == files() and
+              (state / "requests.log").read_bytes() == requests_before and
+              hashlib.sha256(app.read_bytes()).hexdigest() == candidate_hash,
+              pid=pid, version=version(cancelled), state=status(cancelled))
+        native_install(pid, "Update and restart")
+        invalid = wait_for(lambda row: status(row).get("state") == "installFailed",
+                           "signature refusal", 90)
+        section("logs")
+        logs = wait_for(lambda row: "signature" in values(row).get("text", "").lower() and
+                        not values(row).get("general"), "signature refusal in Logs", 15)
+        check("tamper refusal", invalid["pid"] == pid and logs["pid"] == pid and
+              status(invalid).get("failure") == "badSignature" and
+              "signature" in (values(invalid).get("general") or "").lower(),
+              pid=pid, version=version(invalid), general=values(invalid).get("general"),
+              updater=[entry for entry in values(logs)["logs"] if entry["scope"] == "updater"],
+              logsPane=True, signedBinaryUnchanged=hashlib.sha256(app.read_bytes()).hexdigest() == candidate_hash)
+        bad_marker.unlink()
+        section("general")
+        section("check")
+        wait_for(lambda row: status(row).get("state") == "available", "clean update offer")
+        if bundle in ("deb", "rpm"):
+            (state / "decision").write_text("deny")
+            native_install(pid, "Update and restart")
+            denied = wait_for(lambda row: status(row).get("state") == "installFailed",
+                              "package-manager refusal", 90)
+            (state / "decision").write_text("approve")
+            check("package refusal", denied["pid"] == pid and
+                  status(denied).get("failure") == "packageManagerRefused",
+                  state=status(denied), general=values(denied).get("general"))
+        native_install(pid, "Update and restart")
+        restart = wait_for(lambda row: version(row) == NEXT and ready(row), "restarted N+1", 100)
+        fresh_hashes = files()
+        cache_hit = [entry for entry in values(restart)["logs"] if "served from cache" in entry["message"]]
+        check("signed update and data", restart["pid"] != pid and labels(before) == labels(restart) and
+              any(name.startswith("cache/") for name in initial_hashes) and
+              initial_hashes == fresh_hashes and bool(cache_hit),
+              before=initial_hashes, after=fresh_hashes, sources=labels(restart), cacheHit=cache_hit,
+              firstPid=pid, newPid=restart["pid"], version=version(restart))
+        if bundle in ("deb", "rpm"):
+            privilege = (evidence / "privilege.log").read_text().splitlines()
+            commands = [line.split()[0] for line in privilege]
+            check("package fallback and success", commands == ["pkexec", "zenity", "kdialog", "terminal"] * 2,
+                  commands=privilege, newPid=restart["pid"])
+        stop(restart["pid"])
+        if not wait_dead(restart["pid"]):
+            raise RuntimeError("Updated app did not stop for offline replay")
+        _, offline_start = launch(app, offline=True)
+        offline = wait_for(lambda row: row["pid"] != restart["pid"] and
+                           status(row).get("state") == "checkFailed" and ready(row),
+                           "offline start")
+        no_error = not any("update" in error.lower() or "github" in error.lower()
+                           for error in values(offline)["viewErrors"] if error)
+        section("settings")
+        section("general")
+        reason = wait_for(lambda row: values(row).get("general"), "General offline reason")
+        check("offline", no_error and status(offline).get("failure") == "offline" and
+              "couldn't reach GitHub" in values(reason)["general"],
+              started=offline_start.isoformat(), general=values(reason)["general"],
+              viewAlerts=values(offline)["viewErrors"], update=status(offline))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+        (evidence / "fixture-requests.json").write_text(json.dumps(server_requests))
+        if events.exists():
+            shutil.copyfile(events, evidence / events.name)
+        for pid in processes.copy():
+            stop(pid)
+
+try:
+    exercise()
+except Exception as error:
+    print(f"Harness stopped: {error}", file=sys.stderr, flush=True)
+    for criterion in ("availability <60s", "Not now", "tamper refusal", "signed update and data",
+                      "offline", *(("package refusal", "package fallback and success")
+                                   if bundle in ("deb", "rpm") else ())):
+        if criterion not in tests:
+            record(criterion, "not run", blocker=str(error))
+    raise
+if any(item["status"] != "pass" for item in tests.values()):
+    sys.exit(1)

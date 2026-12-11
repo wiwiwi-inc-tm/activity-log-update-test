@@ -1,0 +1,65 @@
+name: S6 installed updater
+on:
+  push:
+    branches: [s6-real-updater]
+    paths: ['s6/run']
+permissions:
+  contents: read
+jobs:
+  verify:
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bundle: appimage
+          - os: ubuntu-latest
+            bundle: deb
+          - os: ubuntu-latest
+            bundle: rpm
+          - os: windows-latest
+            bundle: nsis
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run AppImage or Debian update under Xvfb
+        if: matrix.bundle == 'appimage' || matrix.bundle == 'deb'
+        env:
+          BUNDLE: ${{ matrix.bundle }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xdotool openbox imagemagick libwebkit2gtk-4.1-0 libgtk-3-0t64 libayatana-appindicator3-1 libfuse2t64
+          export S6_TEST_DIR="$PWD/out/test"
+          mkdir -p "$S6_TEST_DIR" out/runtime
+          chmod 700 "$S6_TEST_DIR" out/runtime
+          export XDG_RUNTIME_DIR="$PWD/out/runtime"
+          dbus-run-session -- xvfb-run -a bash -c 'openbox >/dev/null 2>&1 & exec python3 s6/exercise.py "$1"' s6 "$BUNDLE"
+      - name: Run RPM update in Fedora under Xvfb
+        if: matrix.bundle == 'rpm'
+        run: |
+          docker run --rm --volume "$PWD:/work" --workdir /work fedora:43 bash -euxc '
+            dnf -y install webkit2gtk4.1 gtk3 libayatana-appindicator-gtk3 librsvg2 rpm sudo xorg-x11-server-Xvfb xorg-x11-xauth xdotool openbox curl dbus-daemon python3 ImageMagick
+            useradd -u "$(stat -c %u /work)" s6
+            echo "s6 ALL=(root) NOPASSWD: /usr/bin/rpm" > /etc/sudoers.d/s6
+            runuser -u s6 -- bash -c '"'"'
+              export S6_TEST_DIR="$PWD/out/test"
+              mkdir -p "$S6_TEST_DIR" out/runtime
+              chmod 700 "$S6_TEST_DIR" out/runtime
+              export XDG_RUNTIME_DIR="$PWD/out/runtime"
+              dbus-run-session -- xvfb-run -a bash -c "openbox >/dev/null 2>&1 & exec python3 s6/exercise.py rpm"
+            '"'"'
+          '
+      - name: Run NSIS update
+        if: matrix.bundle == 'nsis'
+        shell: pwsh
+        run: |
+          $env:S6_TEST_DIR = Join-Path $PWD 'out/test'
+          python s6/exercise.py nsis
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: s6-evidence-${{ matrix.bundle }}
+          path: out/evidence

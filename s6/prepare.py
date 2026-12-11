@@ -30,8 +30,7 @@ cargo.write_text(re.sub(r'^version = "[^"]+"$', f'version = "{version}"', cargo.
 change("core/src/update/mod.rs", 'pub const REPOSITORY: &str = "wiwiwi-inc-tm/activity-log";', 'pub const REPOSITORY: &str = "wiwiwi-inc-tm/activity-log-update-test";')
 change("core/src/update/mod.rs", '''    Url::parse(&format!(
         "https://github.com/{REPOSITORY}/releases/latest/download/latest.json"
-    ))''', '''    let directory = std::env::var_os("S6_TEST_DIR").map(std::path::PathBuf::from);
-    let name = match directory {
+    ))''', '''    let name = match s6_dir() {
         Some(directory) => {
             use std::io::Write;
             if let Ok(mut requests) = std::fs::OpenOptions::new()
@@ -53,3 +52,24 @@ change("desktop/src/lib.rs", '            crate::updater::get_update_state,', ' 
 change("desktop/src/lib.rs", '            crate::updater::start(app.handle());', '            crate::updater::start(app.handle());\n            crate::s6_probe::start(app.handle());')
 for extension in ("rs", "js"):
     shutil.copyfile(here / f"probe.{extension}", app / f"desktop/src/s6_probe.{extension}")
+
+change("core/src/update/mod.rs", "pub fn manifest_url() -> Url {", """pub fn s6_dir() -> Option<std::path::PathBuf> {
+    std::env::args_os().skip(1).find_map(|arg| {
+        arg.to_str()?.strip_prefix("--s6-dir=").map(std::path::PathBuf::from)
+    }).or_else(|| std::env::var_os("S6_TEST_DIR").map(std::path::PathBuf::from))
+}
+
+pub fn manifest_url() -> Url {""")
+change("core/src/platform/dirs.rs", "    env::var_os(name)", """    if let Some(directory) = crate::update::s6_dir() {
+        match name {
+            "ACTIVITY_LOG_CONFIG" => return Some(directory.join("config.toml")),
+            "ACTIVITY_LOG_CACHE_DIR" => return Some(directory.join("cache")),
+            "S6_TEST_HOME" => return Some(directory.join("home")),
+            _ => {}
+        }
+    }
+    env::var_os(name)""")
+change("core/src/profile/mod.rs", '"activity-log",', '"activity-log-s6",')
+change("core/src/profile/mod.rs", '"activity-log-dev",', '"activity-log-s6-dev",')
+change("core/src/platform/secret_store/macos.rs",
+       'const SERVICE: &str = "Activity Log";', 'const SERVICE: &str = "Activity Log S6";')
