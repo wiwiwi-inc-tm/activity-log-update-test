@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['src-tauri/**', 'tests/build.sh', 'tests/manifest.py']
+    paths: ['.github/workflows/spike.yml', 'src-tauri/**', 'tests/build.sh', 'tests/manifest.py']
 
 jobs:
   build:
@@ -23,10 +23,6 @@ jobs:
             cli: x86_64-pc-windows-msvc.zip
             bundles: nsis
             artifact: nsis
-          - os: macos-latest
-            cli: aarch64-apple-darwin.zip
-            bundles: app
-            artifact: mac
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -63,10 +59,10 @@ jobs:
           BUNDLES: ${{ matrix.bundles }}
         run: |
           set -eu
-          umask 077
+          umask 022
           key="$RUNNER_TEMP/s0.key"
           trap 'rm -f "$key"' EXIT
-          printf '%s' "$S0_TEST_KEY" > "$key"
+          (umask 077; printf '%s' "$S0_TEST_KEY" > "$key")
           bash tests/build.sh "$BUNDLES" "$key"
       - uses: actions/upload-artifact@v4
         with:
