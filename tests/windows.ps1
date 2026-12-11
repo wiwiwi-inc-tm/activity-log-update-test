@@ -18,7 +18,10 @@ $exe = Join-Path $env:LOCALAPPDATA 'Activity Log Update Test/activity-log-update
 
 function Wait-Lines($pattern, $count = 1) {
     for ($i = 0; $i -lt 100; $i++) {
-        if ((Test-Path $log) -and @((Get-Content $log) -match $pattern).Count -ge $count) { return }
+        if (Test-Path $log) {
+            $matchingLines = @(Get-Content -LiteralPath $log | Where-Object { $_ -match $pattern })
+            if ($matchingLines.Count -ge $count) { return }
+        }
         Start-Sleep -Milliseconds 500
     }
     throw "Timeout waiting for $pattern ($count)"
@@ -81,7 +84,7 @@ try {
             $image.Dispose()
             break
         }
-        if ((Test-Path $log) -and (Select-String '^1\.0\.1 .*started' $log)) { break }
+        if ((Test-Path $log) -and (Select-String -Pattern '^1\.0\.1 .*started' -LiteralPath $log)) { break }
         Start-Sleep -Milliseconds 150
     }
     Wait-Lines '^1\.0\.1 .*started.*fixture="s0-persistence-marker"'
