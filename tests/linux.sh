@@ -4,13 +4,20 @@ set -euo pipefail
 bundle=$1
 export TMPDIR="$PWD/out/tmp"
 export XDG_RUNTIME_DIR="$PWD/out/runtime"
+export XDG_CONFIG_HOME="$PWD/out/config"
+export XDG_CACHE_HOME="$PWD/out/cache"
 source tests/x11-dialog.sh
 export RUST_LOG=tauri_plugin_updater=debug
 state="$TMPDIR/activity-updater-s0"
 log="$state/events.log"
-mkdir -p "$state" "$XDG_RUNTIME_DIR" out/evidence out/bin
+mkdir -p "$state" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/activity-log" "$XDG_CACHE_HOME/activity-log" out/evidence out/bin
 chmod 700 "$XDG_RUNTIME_DIR"
 printf 's0-persistence-marker' > "$state/fixture"
+settings="$XDG_CONFIG_HOME/activity-log/config.toml"
+cache="$XDG_CACHE_HOME/activity-log/day.json"
+printf 'fixture-setting' > "$settings"
+printf 'fixture-cache' > "$cache"
+sha256sum "$settings" "$cache" > out/evidence/data.sha256
 trap 'test ! -f "$log" || cat "$log"; cp -f "$log" out/evidence/ 2>/dev/null || true' EXIT
 
 asset="$PWD/out/s0-1.0.0.$bundle"
@@ -110,3 +117,4 @@ else
 fi
 wait_for '^1\.0\.1 .*started.*fixture="s0-persistence-marker"'
 if [[ -f out/evidence/privilege.log ]]; then cat out/evidence/privilege.log; fi
+sha256sum --check out/evidence/data.sha256 | tee out/evidence/persistence.txt

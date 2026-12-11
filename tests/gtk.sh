@@ -5,7 +5,7 @@ source tests/x11-dialog.sh
 mkdir -p out/evidence
 openbox > out/evidence/openbox-gtk.log 2>&1 &
 for action in 'Not now' 'Close' 'Update and restart'; do
-  tests/gtk/target/debug/gtk-confirmation-probe > out/evidence/result &
+  timeout 35s tests/gtk/target/debug/gtk-confirmation-probe > out/evidence/result &
   probe=$!
   dialog_action "$action"
   wait "$probe"
