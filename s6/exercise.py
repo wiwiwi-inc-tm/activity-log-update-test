@@ -134,6 +134,13 @@ def wait_dead(pid):
                 if waited[0]:
                     return True
             except ChildProcessError:
+                if sys.platform == "linux":
+                    try:
+                        stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+                    except FileNotFoundError:
+                        return True
+                    if stat.rpartition(") ")[2].startswith("Z "):
+                        return True
                 try:
                     os.kill(pid, 0)
                 except ProcessLookupError:
