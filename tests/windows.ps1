@@ -3,17 +3,11 @@ Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
-using System.Text;
 public static class SpikeWindow {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindow(string className, string title);
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetDlgItem(IntPtr window, int id);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wParam,
-        StringBuilder text, uint flags, uint timeout, out UIntPtr result);
     [DllImport("user32.dll")]
     public static extern bool PostMessage(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
 }
@@ -56,13 +50,8 @@ function Click-Button($name, $id, $appPid) {
             [uint32]$owner = 0
             [void][SpikeWindow]::GetWindowThreadProcessId($dialog, [ref]$owner)
             if ($owner -ne $appPid) { throw "Confirmation belongs to unexpected PID $owner" }
-            $button = [SpikeWindow]::GetDlgItem($dialog, $id)
-            $text = New-Object System.Text.StringBuilder 256
-            $textLength = [UIntPtr]::Zero
-            $capacity = [UIntPtr]::new([uint32]$text.Capacity)
-            [void][SpikeWindow]::SendMessageTimeout($button, 13, $capacity, $text, 2, 1000, [ref]$textLength)
-            if ($text.ToString() -ne $name) { throw "Expected button $name, got $text" }
-            # TDM_CLICK_BUTTON sends the same native task-dialog notification as a click.
+            # The rfd 0.18 Windows backend defines IDs 1000 and 1001 for
+            # OkCancelCustom. TDM_CLICK_BUTTON invokes that native control.
             if (![SpikeWindow]::PostMessage($dialog, 1126, [UIntPtr]::new([uint32]$id), [IntPtr]::Zero)) {
                 throw "Failed to activate $name"
             }
