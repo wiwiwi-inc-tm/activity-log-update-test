@@ -216,8 +216,9 @@ def restrict_windows_fixture():
         "$sid = [System.Security.Principal.SecurityIdentifier]::new($env:S6_FIXTURE_SID); "
         "$acl = [System.Security.AccessControl.DirectorySecurity]::new(); "
         "$acl.SetSecurityDescriptorSddlForm(('O:{0}D:P(A;OICI;FA;;;{0})' -f $sid.Value)); "
-        "Set-Acl -LiteralPath $env:S6_FIXTURE_FOLDER -AclObject $acl; "
-        "$actual = Get-Acl -LiteralPath $env:S6_FIXTURE_FOLDER; "
+        "$folder = [System.IO.DirectoryInfo]::new($env:S6_FIXTURE_FOLDER); "
+        "[System.IO.FileSystemAclExtensions]::SetAccessControl($folder, $acl); "
+        "$actual = [System.IO.FileSystemAclExtensions]::GetAccessControl($folder); "
         "$rules = @($actual.GetAccessRules($true,$true,"
         "[System.Security.Principal.SecurityIdentifier])); "
         "[pscustomobject]@{ownerIsUser=($actual.GetOwner("
@@ -229,7 +230,7 @@ def restrict_windows_fixture():
     )
     for folder in (state, cache_directory.parent, cache_directory):
         output = sp.check_output(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
             env=dict(os.environ, S6_FIXTURE_SID=sid, S6_FIXTURE_FOLDER=str(folder)),
             text=True, timeout=15).strip()
         verified = json.loads(output)
@@ -399,7 +400,7 @@ def exercise_export(pid):
     x11("windowactivate", "--sync", chooser)
     output = evidence / "fixture.md"
     x11("key", "ctrl+l")
-    x11("type", str(output))
+    x11("type", str(output.with_suffix("")))
     x11("key", "Return")
     until = time.monotonic() + 8
     while not output.is_file() and time.monotonic() < until:
