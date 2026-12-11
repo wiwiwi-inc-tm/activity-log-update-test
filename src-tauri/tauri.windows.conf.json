@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "windows": {
+      "allowDowngrades": false,
+      "nsis": {
+        "template": "installer/installer.nsi",
+        "installerHooks": "installer/hooks.nsh",
+        "installerIcon": "installer/installer.ico",
+        "uninstallerIcon": "installer/installer.ico"
+      }
+    }
+  }
+}

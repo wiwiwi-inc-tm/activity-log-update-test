@@ -1,0 +1,87 @@
+name: Updater spike
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cli: x86_64-unknown-linux-gnu.tgz
+            bundles: appimage,deb,rpm
+          - os: windows-latest
+            cli: x86_64-pc-windows-msvc.zip
+            bundles: nsis
+          - os: macos-latest
+            cli: aarch64-apple-darwin.zip
+            bundles: app
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64
+      - name: Fetch pinned Tauri CLI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLI_ASSET: cargo-tauri-${{ matrix.cli }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tauri-cli"
+          cd "$RUNNER_TEMP/tauri-cli"
+          gh release download tauri-cli-v2.13.0 -R tauri-apps/tauri -p "$CLI_ASSET"
+          case "$CLI_ASSET" in
+            *.zip) unzip -q "$CLI_ASSET";;
+            *.tgz) tar -xzf "$CLI_ASSET";;
+          esac
+          printf '%s\n' "$PWD" >> "$GITHUB_PATH"
+      - name: Build and sign both versions
+        shell: bash
+        env:
+          S0_TEST_KEY: ${{ secrets.S0_TEST_KEY }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          set -eu
+          umask 077
+          key="$RUNNER_TEMP/s0.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$S0_TEST_KEY" > "$key"
+          bash tests/build.sh "$BUNDLES" "$key"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundles-${{ runner.os }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundles-*
+          merge-multiple: true
+          path: out
+      - name: Publish N and N+1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tests/manifest.py
+          for version in 1.0.0 1.0.1; do
+            tag="v$version"
+            if ! gh release view "$tag" > /dev/null 2>&1; then
+              gh release create "$tag" --target "$GITHUB_SHA" --notes "Test key only." --title "$tag"
+            fi
+            gh release upload "$tag" out/"$version"/* --clobber
+          done
+          gh release edit v1.0.1 --latest

@@ -1,0 +1,17 @@
+[package]
+name = "activity-log-update-test"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Disposable updater integration test"
+
+[build-dependencies]
+tauri-build = { version = "=2.8.0", features = [] }
+
+[dependencies]
+tauri = { version = "=2.13.0", features = [] }
+tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["rustls-tls", "zip", "system-proxy"] }
+rfd = { version = "=0.18.0", default-features = false, features = ["gtk3", "common-controls-v6"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "system-proxy"] }
+serde_json = "1"
+env_logger = "0.11"
