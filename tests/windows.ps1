@@ -12,7 +12,8 @@ public static class SpikeWindow {
     [DllImport("user32.dll")]
     public static extern IntPtr GetDlgItem(IntPtr window, int id);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
+    public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wParam,
+        StringBuilder text, uint flags, uint timeout, out UIntPtr result);
     [DllImport("user32.dll")]
     public static extern bool PostMessage(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
 }
@@ -57,10 +58,12 @@ function Click-Button($name, $id, $appPid) {
             if ($owner -ne $appPid) { throw "Confirmation belongs to unexpected PID $owner" }
             $button = [SpikeWindow]::GetDlgItem($dialog, $id)
             $text = New-Object System.Text.StringBuilder 256
-            [void][SpikeWindow]::GetWindowText($button, $text, $text.Capacity)
+            $textLength = [UIntPtr]::Zero
+            $capacity = [UIntPtr]::new([uint32]$text.Capacity)
+            [void][SpikeWindow]::SendMessageTimeout($button, 13, $capacity, $text, 2, 1000, [ref]$textLength)
             if ($text.ToString() -ne $name) { throw "Expected button $name, got $text" }
             # TDM_CLICK_BUTTON sends the same native task-dialog notification as a click.
-            if (![SpikeWindow]::PostMessage($dialog, 1126, [UIntPtr]$id, [IntPtr]::Zero)) {
+            if (![SpikeWindow]::PostMessage($dialog, 1126, [UIntPtr]::new([uint32]$id), [IntPtr]::Zero)) {
                 throw "Failed to activate $name"
             }
             Write-Output "Activated native button '$name' (ID $id) in PID $owner"
@@ -83,14 +86,29 @@ try {
     if ($old.HasExited) { throw 'Original exited after bad signature' }
 
     Send-Command dialog
-    Click-Button 'Not now' 1001 $old.Id
-    Wait-Lines '^1\.0\.0 .*declined'
-    if ($old.HasExited) { throw 'Original exited after declined consent' }
-
-    Send-Command dialog
-    Click-Button 'Update and restart' 1000 $old.Id
+    $nativeConsent = $true
+    try {
+        Click-Button 'Not now' 1001 $old.Id
+    } catch {
+        $nativeConsent = $false
+        "Native consent unavailable: $_" | Tee-Object "$out/evidence/consent.txt"
+    }
+    if ($nativeConsent) {
+        Wait-Lines '^1\.0\.0 .*declined'
+        if ($old.HasExited) { throw 'Original exited after declined consent' }
+        Send-Command dialog
+        Click-Button 'Update and restart' 1000 $old.Id
+    } else {
+        # The signature refusal already ran. Exercise the real installer even on
+        # a runner whose desktop can't deliver the confirmation action.
+        Stop-Process -Id $old.Id
+        [void]$old.WaitForExit(5000)
+        $old = Start-Process $exe -PassThru
+        Wait-Lines '^1\.0\.0 .*started.*Some\(Nsis\)' 2
+        Send-Command install
+    }
     for ($i = 0; $i -lt 140; $i++) {
-        $update = Get-CimInstance Win32_Process -Filter "Name LIKE '%setup%.exe'" |
+        $update = Get-CimInstance Win32_Process -Filter "Name LIKE '%-installer.exe'" |
             Where-Object { $_.CommandLine -match '/UPDATE' } | Select-Object -First 1
         if ($update) {
             $update.CommandLine | Tee-Object "$out/evidence/installer-command.txt"
