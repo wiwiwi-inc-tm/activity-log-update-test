@@ -4,7 +4,7 @@ set -euo pipefail
 bundle=$1
 export TMPDIR="$PWD/out/tmp"
 export XDG_RUNTIME_DIR="$PWD/out/runtime"
-export NO_AT_BRIDGE=0
+source tests/x11-dialog.sh
 export RUST_LOG=tauri_plugin_updater=debug
 state="$TMPDIR/activity-updater-s0"
 log="$state/events.log"
@@ -80,23 +80,6 @@ command_run() {
   mv "$state/next" "$state/command"
 }
 
-dialog_window() {
-  for _ in {1..75}; do
-    local window
-    window=$(xdotool search --onlyvisible --name '^Update Activity Log$' | head -n1 || true)
-    if [[ -n "$window" ]]; then printf '%s\n' "$window"; return; fi
-    sleep .4
-  done
-  return 1
-}
-
-click_button() {
-  local action=$1
-  dialog_window >/dev/null
-  import -window "$(dialog_window)" "out/evidence/$action.png" || true
-  /usr/bin/python3 tests/gtk-button.py "$action"
-}
-
 wait_for '^1\.0\.0 .*started'
 command_run bad
 wait_for '^1\.0\.0 .*failed.*(Minisign|Signature)'
@@ -104,18 +87,17 @@ kill -0 "$original"
 
 if [[ "$bundle" == appimage ]]; then
   command_run dialog
-  click_button 'Not now'
+  dialog_action 'Not now'
   wait_for '^1\.0\.0 .*dialog=Cancel'
   wait_for '^1\.0\.0 .*declined'
 
   command_run dialog
-  window=$(dialog_window)
-  xdotool windowactivate --sync "$window" key alt+F4
+  dialog_action Close
   wait_for '^1\.0\.0 .*dialog=Cancel' 2
   wait_for '^1\.0\.0 .*declined' 2
   kill -0 "$original"
   command_run dialog
-  click_button 'Update and restart'
+  dialog_action 'Update and restart'
   wait_for '^1\.0\.0 .*dialog=Ok'
 else
   printf deny > "$S0_PRIVILEGE_DECISION"
