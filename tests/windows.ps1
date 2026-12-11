@@ -4,6 +4,12 @@ Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class SpikeWindow {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+    [DllImport("user32.dll")]
+    public static extern bool PrintWindow(IntPtr window, IntPtr deviceContext, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr FindWindow(string className, string title);
     [DllImport("user32.dll")]
@@ -43,6 +49,31 @@ function Send-Command($mode) {
     [System.IO.File]::WriteAllText($next, $mode)
     [System.IO.File]::Move($next, (Join-Path $state 'command'))
 }
+function Save-Window($window, $path) {
+    if ($window -eq [IntPtr]::Zero) { return $false }
+    $bounds = New-Object SpikeWindow+Rect
+    if (![SpikeWindow]::GetWindowRect($window, [ref]$bounds)) { return $false }
+    $width = $bounds.Right - $bounds.Left
+    $height = $bounds.Bottom - $bounds.Top
+    if ($width -le 0 -or $height -le 0) { return $false }
+    $image = [System.Drawing.Bitmap]::new($width, $height)
+    $graphics = [System.Drawing.Graphics]::FromImage($image)
+    try {
+        $device = $graphics.GetHdc()
+        try {
+            $printed = [SpikeWindow]::PrintWindow($window, $device, 2)
+        } finally {
+            $graphics.ReleaseHdc($device)
+        }
+        if ($printed) {
+            $image.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+        }
+        return $printed
+    } finally {
+        $graphics.Dispose()
+        $image.Dispose()
+    }
+}
 function Click-Button($name, $id, $appPid) {
     for ($i = 0; $i -lt 100; $i++) {
         $dialog = [SpikeWindow]::FindWindow([NullString]::Value, 'Update Activity Log')
@@ -50,6 +81,7 @@ function Click-Button($name, $id, $appPid) {
             [uint32]$owner = 0
             [void][SpikeWindow]::GetWindowThreadProcessId($dialog, [ref]$owner)
             if ($owner -ne $appPid) { throw "Confirmation belongs to unexpected PID $owner" }
+            [void](Save-Window $dialog "$out/evidence/confirmation-$id.png")
             # The rfd 0.18 Windows backend defines IDs 1000 and 1001 for
             # OkCancelCustom. TDM_CLICK_BUTTON invokes that native control.
             if (![SpikeWindow]::PostMessage($dialog, 1126, [UIntPtr]::new([uint32]$id), [IntPtr]::Zero)) {
@@ -96,23 +128,28 @@ try {
         Wait-Lines '^1\.0\.0 .*started.*Some\(Nsis\)' 2
         Send-Command install
     }
-    for ($i = 0; $i -lt 140; $i++) {
-        $update = Get-CimInstance Win32_Process -Filter "Name LIKE '%-installer.exe'" |
-            Where-Object { $_.CommandLine -match '/UPDATE' } | Select-Object -First 1
-        if ($update) {
-            $update.CommandLine | Tee-Object "$out/evidence/installer-command.txt"
-            if ($update.CommandLine -notmatch '/P /UPDATE /R') { throw 'Wrong installer arguments' }
-            $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $image = [System.Drawing.Bitmap]::new($screen.Width, $screen.Height)
-            $graphics = [System.Drawing.Graphics]::FromImage($image)
-            $graphics.CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
-            $image.Save("$out/evidence/installer.png")
-            $graphics.Dispose()
-            $image.Dispose()
-            break
+    $recorded = $false
+    $captured = $false
+    for ($i = 0; $i -lt 500; $i++) {
+        $setup = Get-Process -Name 'Activity Log Update Test-1.0.1-installer' -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($setup) {
+            if (!$captured) {
+                $captured = Save-Window $setup.MainWindowHandle "$out/evidence/installer.png"
+                if ($captured) { Write-Output "Captured NSIS window '$($setup.MainWindowTitle)'" }
+            }
+            if (!$recorded) {
+                $update = Get-CimInstance Win32_Process -Filter "ProcessId=$($setup.Id)"
+                if ($update.CommandLine) {
+                    $update.CommandLine | Tee-Object "$out/evidence/installer-command.txt"
+                    if ($update.CommandLine -notmatch '/P /UPDATE /R') { throw 'Wrong installer arguments' }
+                    $recorded = $true
+                }
+            }
+            if ($captured -and $recorded) { break }
         }
         if ((Test-Path $log) -and (Select-String -Pattern '^1\.0\.1 .*started' -LiteralPath $log)) { break }
-        Start-Sleep -Milliseconds 150
+        Start-Sleep -Milliseconds 35
     }
     Wait-Lines '^1\.0\.1 .*started.*fixture="s0-persistence-marker"'
     if ($before[0] -ne (Get-FileHash -LiteralPath $settings).Hash -or $before[1] -ne (Get-FileHash -LiteralPath $cache).Hash) {
