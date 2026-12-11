@@ -1,6 +1,11 @@
 name: Verify installed updates
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        type: choice
+        options: [all, windows, linux, gtk]
+        default: all
   workflow_run:
     workflows: [Updater spike]
     types: [completed]
@@ -11,7 +16,9 @@ on:
 jobs:
 
   linux:
-    if: github.event_name != 'push'
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'linux'))
     timeout-minutes: 12
     runs-on: ubuntu-latest
     strategy:
@@ -44,7 +51,9 @@ jobs:
           path: out/evidence
 
   windows:
-    if: github.event_name != 'push'
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+      (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'windows'))
     timeout-minutes: 7
     runs-on: windows-latest
     steps:
@@ -61,7 +70,9 @@ jobs:
           path: out/evidence
 
   gtk:
-    if: github.event_name != 'workflow_run'
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'gtk'))
     timeout-minutes: 12
     runs-on: ubuntu-latest
     steps:
