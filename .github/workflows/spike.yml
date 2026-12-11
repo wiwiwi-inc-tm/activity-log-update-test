@@ -23,6 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
@@ -37,10 +40,13 @@ jobs:
           cd "$RUNNER_TEMP/tauri-cli"
           gh release download tauri-cli-v2.13.0 -R tauri-apps/tauri -p "$CLI_ASSET"
           case "$CLI_ASSET" in
+            *windows*.zip) 7z x "$CLI_ASSET" > /dev/null;;
             *.zip) unzip -q "$CLI_ASSET";;
             *.tgz) tar -xzf "$CLI_ASSET";;
           esac
-          printf '%s\n' "$PWD" >> "$GITHUB_PATH"
+          cli_dir="$PWD"
+          if [[ "$RUNNER_OS" == Windows ]]; then cli_dir=$(cygpath -aw .); fi
+          printf '%s\n' "$cli_dir" >> "$GITHUB_PATH"
       - name: Build and sign both versions
         shell: bash
         env:
@@ -52,7 +58,7 @@ jobs:
           umask 077
           key="$RUNNER_TEMP/s0.key"
           trap 'rm -f "$key"' EXIT
-          printf '%s\n' "$S0_TEST_KEY" > "$key"
+          printf '%s' "$S0_TEST_KEY" > "$key"
           bash tests/build.sh "$BUNDLES" "$key"
       - uses: actions/upload-artifact@v4
         with:
@@ -85,3 +91,51 @@ jobs:
             gh release upload "$tag" out/"$version"/* --clobber
           done
           gh release edit v1.0.1 --latest
+
+  linux:
+    needs: publish
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        bundle: [appimage, deb, rpm]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run AppImage or Debian update under Xvfb
+        if: matrix.bundle != 'rpm'
+        env:
+          BUNDLE: ${{ matrix.bundle }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xdotool openbox python3-pyatspi at-spi2-core imagemagick libwebkit2gtk-4.1-0 libgtk-3-0t64 libayatana-appindicator3-1 libfuse2t64
+          dbus-run-session -- xvfb-run -a bash tests/linux.sh "$BUNDLE"
+      - name: Run RPM update in Fedora under Xvfb
+        if: matrix.bundle == 'rpm'
+        run: |
+          docker run --rm --volume "$PWD:/work" --workdir /work fedora:43 bash -euxc '
+            dnf -y install webkit2gtk4.1 gtk3 libayatana-appindicator-gtk3 librsvg2 rpm sudo xorg-x11-server-Xvfb xorg-x11-xauth xdotool openbox curl dbus-daemon
+            useradd -u "$(stat -c %u /work)" s0
+            echo "s0 ALL=(root) NOPASSWD: /usr/bin/rpm" > /etc/sudoers.d/s0
+            runuser -u s0 -- dbus-run-session -- xvfb-run -a bash tests/linux.sh rpm
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-${{ matrix.bundle }}
+          path: out/evidence
+
+  windows:
+    needs: publish
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the NSIS update
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .\tests\windows.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-nsis
+          path: out/evidence

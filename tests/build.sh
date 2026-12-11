@@ -5,7 +5,7 @@ bundles=$1
 release_key=$2
 export CARGO_TARGET_DIR="$PWD/src-tauri/target"
 for version in 1.0.0 1.0.1; do
-  python3 - "$version" <<'PY'
+  python - "$version" <<'PY'
 import re, sys
 from pathlib import Path
 for name in ["Cargo.toml", "tauri.conf.json"]:

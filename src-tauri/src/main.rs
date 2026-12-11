@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tauri::{utils::platform::bundle_type, AppHandle};
+use tauri::{utils::platform::bundle_type, AppHandle, Manager};
 use tauri_plugin_updater::UpdaterExt;
 
 const ENDPOINT: &str =
@@ -47,7 +47,9 @@ async fn attempt(
 
     if mode == "dialog" {
         use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult};
+        let window = app.get_webview_window("main").ok_or("missing main window")?;
         let decision = AsyncMessageDialog::new()
+            .set_parent(&window)
             .set_title("Update Activity Log")
             .set_description("Your settings, sources and cached activity stay.")
             .set_buttons(MessageButtons::OkCancelCustom(CONFIRM.into(), "Not now".into()))
