@@ -1,0 +1,8 @@
+[package]
+name = "gtk-confirmation-probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rfd = { version = "=0.18.0", default-features = false, features = ["gtk3", "common-controls-v6"] }
+pollster = "0.4"

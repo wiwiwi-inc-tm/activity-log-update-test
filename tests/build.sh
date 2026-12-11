@@ -13,7 +13,7 @@ for name in ["Cargo.toml", "tauri.conf.json"]:
     path.write_text(re.sub(r'1\.0\.[01]', sys.argv[1], path.read_text(), count=1))
 PY
   rm -rf "$CARGO_TARGET_DIR/release/bundle"
-  cargo tauri build --bundles "$bundles" --no-sign
+  cargo tauri build --bundles "$bundles" --no-sign --verbose
   mkdir -p "out/$version"
   out="$PWD/out/$version"
   (
