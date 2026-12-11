@@ -1,5 +1,22 @@
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class SpikeWindow {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string className, string title);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetDlgItem(IntPtr window, int id);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
+    [DllImport("user32.dll")]
+    public static extern bool PostMessage(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
+}
+"@
 $out = Join-Path $PWD 'out'
 New-Item -ItemType Directory -Force "$out/evidence" | Out-Null
 $state = Join-Path ([System.IO.Path]::GetTempPath()) 'activity-updater-s0'
@@ -31,24 +48,27 @@ function Send-Command($mode) {
     [System.IO.File]::WriteAllText($next, $mode)
     [System.IO.File]::Move($next, (Join-Path $state 'command'))
 }
-function Get-Dialog {
-    $root = [System.Windows.Automation.AutomationElement]::RootElement
-    $condition = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::NameProperty, 'Update Activity Log')
-    for ($i = 0; $i -lt 60; $i++) {
-        $dialog = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $condition)
-        if ($dialog) { return $dialog }
-        Start-Sleep -Milliseconds 300
+function Click-Button($name, $id, $appPid) {
+    for ($i = 0; $i -lt 100; $i++) {
+        $dialog = [SpikeWindow]::FindWindow([NullString]::Value, 'Update Activity Log')
+        if ($dialog -ne [IntPtr]::Zero) {
+            [uint32]$owner = 0
+            [void][SpikeWindow]::GetWindowThreadProcessId($dialog, [ref]$owner)
+            if ($owner -ne $appPid) { throw "Confirmation belongs to unexpected PID $owner" }
+            $button = [SpikeWindow]::GetDlgItem($dialog, $id)
+            $text = New-Object System.Text.StringBuilder 256
+            [void][SpikeWindow]::GetWindowText($button, $text, $text.Capacity)
+            if ($text.ToString() -ne $name) { throw "Expected button $name, got $text" }
+            # TDM_CLICK_BUTTON sends the same native task-dialog notification as a click.
+            if (![SpikeWindow]::PostMessage($dialog, 1126, [UIntPtr]$id, [IntPtr]::Zero)) {
+                throw "Failed to activate $name"
+            }
+            Write-Output "Activated native button '$name' (ID $id) in PID $owner"
+            return
+        }
+        Start-Sleep -Milliseconds 250
     }
     throw "Native confirmation window is inaccessible in session $((Get-Process -Id $PID).SessionId)"
-}
-function Click-Button($name) {
-    $dialog = Get-Dialog
-    $condition = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::NameProperty, $name)
-    $button = $dialog.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
-    if (!$button) { throw "Button missing: $name" }
-    $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
 try {
@@ -63,12 +83,12 @@ try {
     if ($old.HasExited) { throw 'Original exited after bad signature' }
 
     Send-Command dialog
-    Click-Button 'Not now'
+    Click-Button 'Not now' 1001 $old.Id
     Wait-Lines '^1\.0\.0 .*declined'
     if ($old.HasExited) { throw 'Original exited after declined consent' }
 
     Send-Command dialog
-    Click-Button 'Update and restart'
+    Click-Button 'Update and restart' 1000 $old.Id
     for ($i = 0; $i -lt 140; $i++) {
         $update = Get-CimInstance Win32_Process -Filter "Name LIKE '%setup%.exe'" |
             Where-Object { $_.CommandLine -match '/UPDATE' } | Select-Object -First 1
