@@ -3,15 +3,17 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, Sy
 $out = Join-Path $PWD 'out'
 New-Item -ItemType Directory -Force "$out/evidence" | Out-Null
 $state = Join-Path ([System.IO.Path]::GetTempPath()) 'activity-updater-s0'
-New-Item -ItemType Directory -Force $state, "$env:APPDATA/activity-log", "$env:LOCALAPPDATA/activity-log/cache" | Out-Null
 $log = Join-Path $state 'events.log'
-$settings = "$env:APPDATA/activity-log/config.toml"
-$cache = "$env:LOCALAPPDATA/activity-log/cache/s0.json"
-Set-Content -NoNewline "$state/fixture" 's0-persistence-marker'
-Set-Content -NoNewline $settings 'fixture-setting'
-Set-Content -NoNewline $cache 'fixture-cache'
+$settings = Join-Path $env:APPDATA 'activity-log\config.toml'
+$cache = Join-Path $env:LOCALAPPDATA 'activity-log\cache\s0.json'
+foreach ($folder in $state, (Split-Path $settings), (Split-Path $cache)) {
+    [System.IO.Directory]::CreateDirectory($folder) | Out-Null
+}
+[System.IO.File]::WriteAllText((Join-Path $state 'fixture'), 's0-persistence-marker')
+[System.IO.File]::WriteAllText($settings, 'fixture-setting')
+[System.IO.File]::WriteAllText($cache, 'fixture-cache')
 cmdkey.exe /generic:activity-log/config-key /user:s0-fixture /pass:disposable-test-only
-$before = (Get-FileHash $settings).Hash, (Get-FileHash $cache).Hash
+$before = (Get-FileHash -LiteralPath $settings).Hash, (Get-FileHash -LiteralPath $cache).Hash
 $exe = Join-Path $env:LOCALAPPDATA 'Activity Log Update Test/activity-log-update-test.exe'
 
 function Wait-Lines($pattern, $count = 1) {
@@ -22,8 +24,9 @@ function Wait-Lines($pattern, $count = 1) {
     throw "Timeout waiting for $pattern ($count)"
 }
 function Send-Command($mode) {
-    Set-Content -NoNewline "$state/next" $mode
-    Move-Item "$state/next" "$state/command"
+    $next = Join-Path $state 'next'
+    [System.IO.File]::WriteAllText($next, $mode)
+    [System.IO.File]::Move($next, (Join-Path $state 'command'))
 }
 function Get-Dialog {
     $root = [System.Windows.Automation.AutomationElement]::RootElement
@@ -82,7 +85,7 @@ try {
         Start-Sleep -Milliseconds 150
     }
     Wait-Lines '^1\.0\.1 .*started.*fixture="s0-persistence-marker"'
-    if ($before[0] -ne (Get-FileHash $settings).Hash -or $before[1] -ne (Get-FileHash $cache).Hash) {
+    if ($before[0] -ne (Get-FileHash -LiteralPath $settings).Hash -or $before[1] -ne (Get-FileHash -LiteralPath $cache).Hash) {
         throw 'User data changed'
     }
     $credential = cmdkey.exe /list:activity-log/config-key | Out-String
