@@ -20,9 +20,11 @@ printf 'fixture-cache' > "$cache"
 sha256sum "$settings" "$cache" > out/evidence/data.sha256
 trap 'test ! -f "$log" || cat "$log"; cp -f "$log" out/evidence/ 2>/dev/null || true' EXIT
 
-asset="$PWD/out/s0-1.0.0.$bundle"
+extension=$bundle
+if [[ "$bundle" == appimage ]]; then extension=AppImage; fi
+asset="$PWD/out/s0-1.0.0.$extension"
 curl --fail --silent --show-error --location --retry 4 \
-  "https://github.com/wiwiwi-inc-tm/activity-log-update-test/releases/download/v1.0.0/s0-1.0.0.$bundle" -o "$asset"
+  "https://github.com/wiwiwi-inc-tm/activity-log-update-test/releases/download/v1.0.0/s0-1.0.0.$extension" -o "$asset"
 
 case "$bundle" in
   appimage)
