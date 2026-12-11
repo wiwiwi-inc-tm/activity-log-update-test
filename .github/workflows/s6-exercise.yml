@@ -10,15 +10,49 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.targets.outputs.matrix }}
+      build_run: ${{ steps.targets.outputs.build_run }}
+      artifact: ${{ steps.targets.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - id: targets
         run: |
-          echo "matrix=$(jq -c . s6/run)" >> "$GITHUB_OUTPUT"
-  verify:
+          echo "matrix=$(jq -c '{include}' s6/run)" >> "$GITHUB_OUTPUT"
+          echo "build_run=$(jq -r .buildRun s6/run)" >> "$GITHUB_OUTPUT"
+          echo "artifact=$(jq -r .artifact s6/run)" >> "$GITHUB_OUTPUT"
+  publish:
     needs: targets
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.targets.outputs.artifact }}
+          run-id: ${{ needs.targets.outputs.build_run }}
+          github-token: ${{ github.token }}
+          path: out
+      - name: Append this platform's assets to the test releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.83.1 --pattern latest.json --pattern latest-bad.json --dir prior
+          python3 s6/manifest.py out prior
+          for version in 1.83.0 1.83.1; do
+            assets=()
+            for asset in "out/$version/"*; do
+              [[ "$asset" == */latest*.json ]] || assets+=("$asset")
+            done
+            gh release upload "v$version" --clobber "${assets[@]}"
+          done
+          gh release upload v1.83.1 --clobber out/1.83.1/latest.json out/1.83.1/latest-bad.json
+  verify:
+    needs: [targets, publish]
     timeout-minutes: 18
     strategy:
       fail-fast: false

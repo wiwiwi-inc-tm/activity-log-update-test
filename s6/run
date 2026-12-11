@@ -1,1 +1,1 @@
-{"include":[{"os":"ubuntu-latest","bundle":"appimage"},{"os":"ubuntu-latest","bundle":"deb"},{"os":"ubuntu-latest","bundle":"rpm"}]}
+{"buildRun":"48827628163","artifact":"s6-bundles-linux","include":[{"os":"ubuntu-latest","bundle":"appimage"},{"os":"ubuntu-latest","bundle":"deb"},{"os":"ubuntu-latest","bundle":"rpm"}]}

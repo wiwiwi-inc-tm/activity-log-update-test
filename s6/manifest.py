@@ -19,8 +19,17 @@ targets = {
     "windows-x86_64-nsis": "exe",
 }
 
-good = {}
-bad = {}
+def existing(filename):
+    if len(sys.argv) < 3:
+        return {}
+    previous = Path(sys.argv[2]) / filename
+    data = json.loads(previous.read_text())
+    assert data["version"] == version
+    return data["platforms"]
+
+
+good = existing("latest.json")
+bad = existing("latest-bad.json")
 for target, extension in targets.items():
     suffix = f".{extension}" if extension != "exe" else "-setup.exe"
     asset = builds / f"s6-{version}{suffix}"
