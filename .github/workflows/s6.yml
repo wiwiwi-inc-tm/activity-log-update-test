@@ -1,0 +1,80 @@
+name: S6 real updater
+on:
+  push:
+    branches: [s6-real-updater]
+    paths: ['.github/workflows/s6.yml', 's6/build.sh', 's6/prepare.py', 's6/probe.*']
+permissions:
+  contents: read
+jobs:
+  build:
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bundles: deb,rpm,appimage
+            artifact: linux
+            cli: x86_64-unknown-linux-gnu.tgz
+          - os: windows-latest
+            bundles: nsis
+            artifact: windows
+            cli: x86_64-pc-windows-msvc.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch product source
+        shell: bash
+        run: |
+          git init app
+          git -C app fetch --depth 1 https://github.com/wiwiwi-inc-tm/activity-log.git 5c2f5de5a333f9ef796734f72c6564e12b586893
+          git -C app checkout --detach FETCH_HEAD
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+          package_json_file: app/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: app/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64
+      - name: Fetch pinned signer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLI_ASSET: cargo-tauri-${{ matrix.cli }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tauri-cli"
+          cd "$RUNNER_TEMP/tauri-cli"
+          gh release download tauri-cli-v2.13.0 -R tauri-apps/tauri -p "$CLI_ASSET"
+          case "$CLI_ASSET" in
+            *windows*.zip) 7z x "$CLI_ASSET" > /dev/null;;
+            *.tgz) tar -xzf "$CLI_ASSET";;
+          esac
+          cli_dir="$PWD"
+          if [[ "$RUNNER_OS" == Windows ]]; then cli_dir=$(cygpath -aw .); fi
+          printf '%s\n' "$cli_dir" >> "$GITHUB_PATH"
+      - name: Build and sign both versions
+        shell: bash
+        env:
+          S6_TEST_KEY: ${{ secrets.S6_TEST_KEY }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          set -eu
+          pnpm --dir app install --frozen-lockfile
+          key="$RUNNER_TEMP/s6.key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s' "$S6_TEST_KEY" > "$key")
+          bash s6/build.sh "$PWD/app" "$BUNDLES" "$key" "$PWD/s6/test.pub"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: s6-bundles-${{ matrix.artifact }}
+          path: out/
+          if-no-files-found: error
