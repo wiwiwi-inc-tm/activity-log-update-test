@@ -1,3 +1,4 @@
+import csv
 import ctypes
 import datetime as dt
 import hashlib
@@ -17,6 +18,8 @@ import urllib.request
 N, NEXT = "1.83.0", "1.83.1"
 BASE = "https://github.com/wiwiwi-inc-tm/activity-log-update-test/releases/download"
 bundle = sys.argv[1]
+test_export = (bundle == "appimage" and
+               json.loads(pathlib.Path("s6/run").read_text()).get("exportGtk", False))
 state = pathlib.Path(os.environ["S6_TEST_DIR"]).resolve()
 cache_directory = state / "cache"
 if bundle == "nsis":
@@ -206,6 +209,15 @@ def files():
     return {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in paths.items()}
 
 
+def restrict_windows_fixture():
+    identity = sp.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True).strip()
+    sid = next(csv.reader([identity]))[1]
+    grant = f"*{sid}:(OI)(CI)F"
+    for folder in (state, cache_directory.parent, cache_directory):
+        sp.run(["icacls", str(folder), "/grant:r", grant, "/inheritance:r"],
+               check=True, capture_output=True, timeout=15)
+
+
 def windows_environment(original=None):
     """Make the test-only observer directory available to the fresh shell-launched app."""
     import winreg
@@ -296,7 +308,14 @@ class MockJira(http.server.BaseHTTPRequestHandler):
         if path == "/rest/api/2/myself":
             payload = {"key": "S6-ACCOUNT", "name": "s6-fixture"}
         elif path == "/rest/api/2/search":
-            payload = {"total": 0, "issues": []}
+            issues = []
+            if test_export:
+                when = (now() - dt.timedelta(days=1)).isoformat()
+                issues.append({"key": "S6-1", "fields": {
+                    "summary": "S6 export fixture", "status": {"name": "Open"},
+                    "issuetype": {"name": "Task"}, "created": when, "updated": when,
+                }})
+            payload = {"total": len(issues), "issues": issues}
         else:
             self.send_error(404)
             return
@@ -312,6 +331,8 @@ class MockJira(http.server.BaseHTTPRequestHandler):
 
 def fixture(port):
     cache_directory.mkdir(parents=True, mode=0o700)
+    if bundle == "nsis":
+        restrict_windows_fixture()
     (state / "home").mkdir(mode=0o700)
     config = state / "config.toml"
     config.write_text(f'''[[jira]]
@@ -323,6 +344,49 @@ token = "s6-fixture-token"
     config.chmod(0o600)
     os.environ.update(ACTIVITY_LOG_CONFIG=str(config), ACTIVITY_LOG_CACHE_DIR=str(cache_directory),
                       S6_TEST_HOME=str(state / "home"))
+
+def exercise_export(pid):
+    def x11(*args, capture=False, required=True):
+        return sp.run(["xdotool", *map(str, args)], check=required, timeout=8,
+                      text=True, capture_output=capture)
+    windows = x11("search", "--onlyvisible", "--pid", pid, capture=True).stdout.split()
+    window = max(windows, key=lambda identifier:
+                 int(x11("getwindowgeometry", "--shell", identifier, capture=True)
+                     .stdout.split("WIDTH=")[1].splitlines()[0]))
+    geometry = x11("getwindowgeometry", "--shell", window, capture=True).stdout
+    width = int(geometry.split("WIDTH=")[1].splitlines()[0])
+    x11("windowactivate", "--sync", window)
+    for offset in (76, 80, 68):
+        x11("mousemove", "--window", window, width - offset, 20)
+        time.sleep(0.7)
+        if "Export Markdown" in values(observe()).get("text", ""):
+            break
+    x11("click", 1)
+    until = time.monotonic() + 8
+    while time.monotonic() < until:
+        result = x11("search", "--onlyvisible", "--name", "^Export activity log$",
+                     capture=True, required=False)
+        if result.returncode == 0:
+            chooser = result.stdout.split()[0]
+            break
+        time.sleep(0.2)
+    else:
+        raise RuntimeError("The GTK export save dialog did not appear")
+    sp.run(["import", "-window", chooser, str(evidence / "export-dialog.png")], timeout=8)
+    x11("windowactivate", "--sync", chooser)
+    output = evidence / "fixture.md"
+    x11("key", "ctrl+l")
+    x11("type", str(output))
+    x11("key", "Return")
+    until = time.monotonic() + 8
+    while not output.is_file() and time.monotonic() < until:
+        time.sleep(0.2)
+    saved = output.is_file() and "S6 export fixture" in output.read_text()
+    check("GTK export save dialog", saved, chooserShown=True, markdownSaved=saved)
+    if not saved:
+        x11("key", "Escape")
+        raise RuntimeError("The export did not save its fixture row to the selected file")
+
 
 def exercise():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockJira)
@@ -356,6 +420,9 @@ def exercise():
             raise RuntimeError("No installable test release was offered")
         pid = offered["pid"]
         before = wait_for(ready, "initial collection")
+        if test_export:
+            exercise_export(pid)
+            return
         if bundle == "app" and os.getenv("S6_PLAINTEXT_REPLAY"):
             replacement = config.with_suffix(".plain")
             replacement.write_bytes(plaintext_config)

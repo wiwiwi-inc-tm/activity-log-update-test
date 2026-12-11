@@ -1,1 +1,1 @@
-{"buildRun":"48827628163","artifact":"s6-bundles-windows","replay":2,"include":[{"os":"windows-latest","bundle":"nsis"}]}
+{"buildRun":"48827628163","artifact":"s6-bundles-windows","replay":3,"exportGtk":true,"include":[{"os":"windows-latest","bundle":"nsis"},{"os":"ubuntu-latest","bundle":"appimage"}]}
